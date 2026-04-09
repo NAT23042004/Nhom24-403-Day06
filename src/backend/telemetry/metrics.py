@@ -36,14 +36,15 @@ class PerformanceTracker:
 
         # Pricing per 1M tokens (Approximated)
         rates = {
-            "gemini-1.5-flash": {"input": 0.075, "output": 0.3},
+            "gemini-2.5-flash": {"input": 0.075, "output": 0.3},
+            "gemma-4-31b": {"input": 0.1, "output": 0.5},
             "gpt-4o-mini": {"input": 0.150, "output": 0.6},
             "default": {"input": 0.1, "output": 0.5},
         }
 
         rate = rates.get(model.lower(), rates["default"])
 
-        cost = (prompt_tokens / 1, 000, 000) * rate["input"] + (completion_tokens / 1, 000, 000) * rate["output"]
+        cost = (prompt_tokens / 1_000_000) * rate["input"] + (completion_tokens / 1_000_000) * rate["output"]
         return round(cost, 6)
 
     def get_session_summary(self) -> Dict[str, Any]:

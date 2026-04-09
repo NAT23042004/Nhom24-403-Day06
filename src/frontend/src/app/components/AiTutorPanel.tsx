@@ -18,6 +18,7 @@ interface ChatSession {
   grade: string;
   subject: string;
   messages: Message[];
+  hintsCount: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -26,6 +27,14 @@ interface SubjectContext {
   grade: string;
   subject: string;
 }
+
+interface ChatApiResponse {
+  reply: string;
+  intent: string;
+  hints_count: number;
+}
+
+const API_BASE_URL = import.meta.env.VITE_BACKEND_URL ?? "http://127.0.0.1:8000";
 
 // ─── Data ────────────────────────────────────────────────────────────
 const grades = [
@@ -65,17 +74,6 @@ function getSubjectLabel(id: string) {
 }
 function getGradeLabel(id: string) {
   return grades.find((g) => g.id === id)?.label ?? `Lớp ${id}`;
-}
-
-function getMockResponse(ctx: SubjectContext, userMsg: string): string {
-  const sub = getSubjectLabel(ctx.subject);
-  const gr = getGradeLabel(ctx.grade);
-  const responses = [
-    `Đây là câu hỏi hay về ${sub} ${gr}! Tôi đã tra cứu tài liệu ${sub} ${gr} trên hệ thống Vinschool.\n\nĐể trả lời câu hỏi "${userMsg.slice(0, 40)}...", chúng ta cần xem xét các kiến thức sau:\n\n📖 Theo SGK ${sub} ${gr}, chương trình hiện hành...\n\nBạn có muốn tôi giải thích chi tiết hơn không?`,
-    `Tôi đã tìm thấy nội dung liên quan trong tài liệu ${sub} ${gr} của Vinschool.\n\nVới câu hỏi này, bạn cần nắm vững:\n• Kiến thức cơ bản trong bài học\n• Các công thức/quy tắc áp dụng\n• Phương pháp giải bài tập dạng này\n\nHãy hỏi thêm nếu bạn cần làm rõ phần nào nhé! 📚`,
-    `Rất tốt! Câu hỏi này nằm trong chương trình ${sub} ${gr}.\n\nDựa trên tài liệu có sẵn, tôi sẽ hướng dẫn bạn từng bước:\n\nBước 1: Xác định dữ kiện đề bài\nBước 2: Áp dụng kiến thức đã học\nBước 3: Trình bày lời giải\n\nBạn thử làm theo rồi cho tôi xem kết quả nhé!`,
-  ];
-  return responses[Math.floor(Math.random() * responses.length)];
 }
 
 function getSuggestedQuestions(ctx: SubjectContext) {
@@ -119,7 +117,12 @@ const STORAGE_KEY = "vinschool_ai_sessions";
 function loadSessions(): ChatSession[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : [];
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ChatSession[];
+    return parsed.map((session) => ({
+      ...session,
+      hintsCount: typeof session.hintsCount === "number" ? session.hintsCount : 0,
+    }));
   } catch {
     return [];
   }
@@ -147,6 +150,7 @@ export function AiTutorPanel({ onClose }: AiTutorPanelProps) {
 
   const [input, setInput] = useState("");
   const [isTyping, setIsTyping] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -177,6 +181,7 @@ export function AiTutorPanel({ onClose }: AiTutorPanelProps) {
           timestamp: Date.now(),
         },
       ],
+      hintsCount: 0,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -216,42 +221,79 @@ export function AiTutorPanel({ onClose }: AiTutorPanelProps) {
     }
   };
 
-  const sendMessage = (text: string) => {
+  const sendMessage = async (text: string) => {
     if (!text.trim() || !activeSession || !selectedGrade || !selectedSubject) return;
+    const sessionId = activeSession.id;
+    const trimmedText = text.trim();
 
     const userMsg: Message = {
       id: Date.now().toString(),
       role: "user",
-      content: text.trim(),
+      content: trimmedText,
       timestamp: Date.now(),
     };
 
+    const requestMessages = [...activeSession.messages, userMsg];
+
     setSessions((prev) =>
       prev.map((s) =>
-        s.id === activeSession.id
+        s.id === sessionId
           ? { ...s, messages: [...s.messages, userMsg], updatedAt: Date.now() }
           : s
       )
     );
     setInput("");
+    setApiError(null);
     setIsTyping(true);
 
-    setTimeout(() => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: requestMessages.map((m) => ({ role: m.role, content: m.content })),
+          grade: selectedGrade,
+          subject: selectedSubject,
+          hints_count: activeSession.hintsCount,
+        }),
+      });
+
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail || "Backend request failed");
+      }
+
+      const data: ChatApiResponse = await response.json();
       const aiMsg: Message = {
         id: (Date.now() + 1).toString(),
         role: "assistant",
-        content: getMockResponse({ grade: selectedGrade, subject: selectedSubject }, text.trim()),
+        content: data.reply,
         timestamp: Date.now(),
       };
+
       setSessions((prev) =>
         prev.map((s) =>
-          s.id === activeSession.id
-            ? { ...s, messages: [...s.messages, aiMsg], updatedAt: Date.now() }
+          s.id === sessionId
+            ? { ...s, messages: [...s.messages, aiMsg], hintsCount: data.hints_count, updatedAt: Date.now() }
             : s
         )
       );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Khong ket noi duoc backend";
+      setApiError("Khong ket noi duoc backend. Vui long kiem tra FastAPI server.");
+
+      const aiMsg: Message = {
+        id: (Date.now() + 1).toString(),
+        role: "assistant",
+        content: `Mình chưa thể kết nối tới backend: ${message}`,
+        timestamp: Date.now(),
+      };
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, messages: [...s.messages, aiMsg], updatedAt: Date.now() } : s))
+      );
+    } finally {
       setIsTyping(false);
-    }, 1200);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -499,9 +541,18 @@ export function AiTutorPanel({ onClose }: AiTutorPanelProps) {
                   style={{ background: subjects.find((s) => s.id === activeSession.subject)?.color }}
                 />
                 {getSubjectLabel(activeSession.subject)} {getGradeLabel(activeSession.grade)}
+                <span className="text-blue-500">· Hint {activeSession.hintsCount}/5</span>
                 <span className="text-blue-400">· Tài liệu Vinschool</span>
               </div>
             </div>
+
+            {apiError && (
+              <div className="max-w-3xl mx-auto">
+                <div className="px-3 py-2 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">
+                  {apiError}
+                </div>
+              </div>
+            )}
 
             {activeSession.messages.map((msg) => (
               <div

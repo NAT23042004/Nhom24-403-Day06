@@ -1,6 +1,11 @@
 langchain-core
 langgraph
-google-generativeai
+google-genai
 openai
 loguru
 python-dotenv
+fastapi
+uvicorn
+pydantic
+python-multipart
+pypdf

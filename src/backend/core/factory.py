@@ -11,7 +11,7 @@ class LLMFactory:
         provider_name: str, model_name: Optional[str] = None, api_key: Optional[str] = None
     ) -> LLMProvider:
         if provider_name.lower() == "gemini":
-            return GeminiProvider(model_name or "gemini-1.5-flash", api_key)
+            return GeminiProvider(model_name or "gemma-4-31b", api_key)
         elif provider_name.lower() == "openai":
             return OpenAIProvider(model_name or "gpt-4o-mini", api_key)
         else:

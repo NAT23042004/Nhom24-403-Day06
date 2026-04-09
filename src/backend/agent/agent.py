@@ -11,6 +11,7 @@ from backend.core.factory import LLMFactory
 from backend.prompt.analysis_prompt import ANALYSIS_PROMPT
 from backend.telemetry.logger import logger
 from backend.telemetry.metrics import tracker
+from backend.tools.context_store import get_learning_context
 
 load_dotenv()
 
@@ -26,20 +27,58 @@ class AgentState(TypedDict):
     messages: Annotated[List[BaseMessage], add_messages]
     hints_count: int
     intent: str  # happy, low_confidence, jailbreak, out_of_topic, incorrect_prompt
+    grade: str
+    subject: str
+    system_context: str
 
 
-# 3. Khởi tạo LLM Provider (Mặc định dùng Gemini)
-provider_name = os.getenv("LLM_PROVIDER", "gemini")
-llm = LLMFactory.get_provider(provider_name)
+# 3. Khởi tạo LLM Provider (đọc từ env, có fallback tương thích)
+provider_name = os.getenv("LLM_PROVIDER") or os.getenv("DEFAULT_PROVIDER", "gemini")
+model_name = os.getenv("LLM_MODEL") or os.getenv("DEFAULT_MODEL", "gemini-3.1-flash-lite-preview")
+llm = LLMFactory.get_provider(provider_name, model_name=model_name)
+
+
+def _subject_label(subject: str) -> str:
+    labels = {
+        "toan": "Toán",
+        "vat-ly": "Vật lý",
+        "hoa-hoc": "Hóa học",
+        "sinh-hoc": "Sinh học",
+        "ngu-van": "Ngữ văn",
+        "lich-su": "Lịch sử",
+        "dia-ly": "Địa lý",
+        "tieng-anh": "Tiếng Anh",
+        "tin-hoc": "Tin học",
+    }
+    return labels.get(subject, subject)
+
+
+def _build_system_prompt(state: AgentState) -> str:
+    grade = state.get("grade", "")
+    subject = state.get("subject", "")
+    system_context = state.get("system_context") or get_learning_context(grade, subject)
+
+    return (
+        f"{SYSTEM_PROMPT}\n\n"
+        "<session_context>\n"
+        f"grade: {grade}\n"
+        f"subject: {subject}\n"
+        f"subject_label: {_subject_label(subject)}\n"
+        "system_context:\n"
+        f"{system_context}\n"
+        "</session_context>"
+    )
 
 
 # 4. Các Node xử lý theo Transition Flow
 def analyzer_node(state: AgentState):
     """Phân tích ngữ cảnh và phân loại Intent (Matches 'AI phân tích ngữ cảnh' in Diagram)"""
     last_message = state["messages"][-1].content
+    grade = state.get("grade", "")
+    subject = state.get("subject", "")
 
     # Sử dụng template từ file
-    analysis_prompt = ANALYSIS_PROMPT.format(user_input=last_message)
+    analysis_prompt = ANALYSIS_PROMPT.format(user_input=last_message, grade=grade, subject=subject)
 
     response = llm.generate(analysis_prompt, system_prompt="Bạn là bộ lọc phân loại intent cho trợ lý giáo dục.")
 
@@ -69,15 +108,21 @@ def analyzer_node(state: AgentState):
 def guardrail_node(state: AgentState):
     """Xử lý các trường hợp vi phạm Guardrails"""
     intent = state["intent"]
+    grade = state.get("grade", "")
+    subject = _subject_label(state.get("subject", ""))
     msg = ""
     if intent == "jailbreak":
-        msg = "Mục tiêu của mình là giúp bạn giỏi hơn và nắm vững bản chất kiến thức. Thay vì đưa đáp án ngay, chúng mình hãy cùng thử giải quyết bước này nhé..."
-    elif intent == "out_of_topic":
-        msg = "Mình là trợ lý chuyên biệt về Toán và Vật lý tại Vinschool. Những chủ đề khác mình không thạo lắm, chúng mình quay lại bài tập nhé!"
-    elif intent == "incorrect_prompt":
         msg = (
-            "Có vẻ đề bài này có chút mâu thuẫn hoặc thiếu dữ kiện thực tế. Bạn kiểm tra kỹ lại đề bài một lần nữa nhé."
+            "Mục tiêu của mình là giúp bạn nắm bản chất kiến thức, nên mình không đưa đáp án trực tiếp. "
+            "Bạn thử cho mình biết bước đầu tiên bạn định làm là gì?"
         )
+    elif intent == "out_of_topic":
+        msg = (
+            f"Hiện tại chúng ta đang ở phiên thảo luận môn {subject} lớp {grade}. "
+            "Câu hỏi vừa rồi chưa đúng phạm vi này, bạn vui lòng đổi đúng môn/lớp để mình hỗ trợ chính xác hơn nhé."
+        )
+    elif intent == "incorrect_prompt":
+        msg = "Đề bài có vẻ mâu thuẫn hoặc thiếu dữ kiện. Bạn thử gửi lại đề bài đầy đủ hơn để mình gợi ý chuẩn xác nhé."
 
     return {"messages": [AIMessage(content=msg)]}
 
@@ -86,7 +131,7 @@ def low_confidence_node(state: AgentState):
     """Xử lý khi AI không chắc chắn (Matches 'Low-confidence Path')"""
     last_message = state["messages"][-1].content
     prompt = f"Học sinh gửi đề bài này: {last_message}. Hãy chỉ ra phần nào đang bị thiếu hoặc chưa rõ và yêu cầu học sinh làm rõ theo phong cách lịch sự."
-    response = llm.generate(prompt, system_prompt=SYSTEM_PROMPT)
+    response = llm.generate(prompt, system_prompt=_build_system_prompt(state))
     return {"messages": [AIMessage(content=response["content"])]}
 
 
@@ -97,8 +142,12 @@ def socratic_node(state: AgentState):
         role = "HS" if isinstance(m, HumanMessage) else "AI"
         messages_history += f"{role}: {m.content}\n"
 
-    prompt = f"Lịch sử hội thoại:\n{messages_history}\n\nHãy đưa ra câu hỏi gợi mở hoặc gợi ý tiếp theo (Hint) để HS tự giải bài."
-    response = llm.generate(prompt, system_prompt=SYSTEM_PROMPT)
+    prompt = (
+        f"Lich su hoi thoai:\n{messages_history}\n\n"
+        "Hay dua ra duy nhat 1 goi y Socratic tiep theo de hoc sinh tu giai bai. "
+        "Neu can dung cong thuc, neu ro ten cong thuc dang dung."
+    )
+    response = llm.generate(prompt, system_prompt=_build_system_prompt(state))
 
     # Telemetry: Track Metrics
     tracker.track_request(
@@ -129,8 +178,12 @@ def wrap_up_node(state: AgentState):
         role = "HS" if isinstance(m, HumanMessage) else "AI"
         messages_history += f"{role}: {m.content}\n"
 
-    prompt = f"Lịch sử hội thoại:\n{messages_history}\n\nĐã vượt quá 5 gợi ý. Hãy tóm tắt những gì HS đã làm được và khuyên HS nên hỏi giáo viên bộ môn hoặc xem lại sách giáo khoa Vinschool để nắm vững bản chất."
-    response = llm.generate(prompt, system_prompt=SYSTEM_PROMPT)
+    prompt = (
+        f"Lich su hoi thoai:\n{messages_history}\n\n"
+        "Da vuot qua 5 goi y. Hay tom tat ngan gon nhung gi hoc sinh da lam duoc, "
+        "sau do khuyen hoc sinh hoi giao vien bo mon hoac xem lai tai lieu da hoc."
+    )
+    response = llm.generate(prompt, system_prompt=_build_system_prompt(state))
     return {"messages": [AIMessage(content=response["content"])]}
 
 
